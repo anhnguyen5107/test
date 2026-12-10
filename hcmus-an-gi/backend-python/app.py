@@ -1,0 +1,2147 @@
+"""
+HCMUS An Gi — FastAPI + MySQL
+Chay: uvicorn app:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+import sys
+
+# Console Windows mặc định cp1252: print() có tiếng Việt làm request lỗi 500
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+import httpx
+import unicodedata
+import math
+import os
+import re
+import uuid
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from typing import Any, Literal, Optional
+from pathlib import Path
+from threading import Event, Thread
+
+import mysql.connector
+from dotenv import load_dotenv
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from jose import JWTError, jwt
+import bcrypt
+from pydantic import BaseModel, EmailStr, Field
+
+import io
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
+
+from menu_scan import scan_menu_images
+from services.ingredient_analyzer import analyze_dishes_background, poll_missing_ingredients
+from starlette.concurrency import run_in_threadpool
+from rate_limit import (
+    check_contribute_allowed,
+    queue_enter,
+    queue_leave,
+    queue_stats,
+    record_contribute,
+)
+
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(ENV_PATH, override=True)
+
+from auth_deps import current_user, verified_user
+from input_understanding.translation import translate_for_regex
+from input_understanding.slang import fallback_emotion, normalize_slang
+from input_understanding.search_modifiers import search_modifiers, ordinal_choice
+from input_understanding.schemas import ExtractedIntent
+from input_understanding.extractor import extract_intent
+from input_understanding.validator import validate_intent
+from input_understanding.context import UNLIMITED_PATTERNS, merge_context, merge_limits
+from input_understanding.normalizer import parse_budget_bounds
+from input_understanding.food import accepts_any_dish, slugify_food, extract_search_keywords, fallback_extract_food
+
+import firebase_admin
+from firebase_admin import credentials, auth as fb_auth
+
+from services.ingredient_names import (
+    canonical_allergen_list,
+    find_unverifiable_allergens,
+)
+_sa = (os.getenv("FIREBASE_SERVICE_ACCOUNT") or "").strip().strip('"').strip("'")
+if not firebase_admin._apps:
+    if not _sa:
+        raise RuntimeError("Khong doc duoc FIREBASE_SERVICE_ACCOUNT tu .env (kiem tra ten bien, file .env co luu chua)")
+    _sa_path = Path(_sa)
+    if not _sa_path.is_absolute():
+        _sa_path = Path(__file__).resolve().parent / _sa_path   # tinh theo thu muc cua app.py
+    if not _sa_path.exists():
+        raise RuntimeError(f"Khong thay file Firebase JSON tai: {_sa_path}")
+    firebase_admin.initialize_app(credentials.Certificate(str(_sa_path)))
+
+
+load_dotenv()
+
+from db_config import MYSQL
+
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-me")
+def hash_password(password: str) -> str:
+    pwd_bytes = password.encode("utf-8")[:72]
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(pwd_bytes, salt).decode("utf-8")
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    try:
+        pwd_bytes = plain_password.encode("utf-8")[:72]
+        return bcrypt.checkpw(pwd_bytes, hashed_password.encode("utf-8"))
+    except Exception:
+        return False
+
+app = FastAPI(title="HCMUS An Gi API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+from routers.heana import router as heana_router
+app.include_router(heana_router, prefix="/api/heana")
+from routers.alley import router as alley_router
+app.include_router(alley_router, prefix="/api/heana")
+
+# ---------------------------------------------------------------- avatar
+UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+AVATAR_DIR = UPLOAD_DIR / "avatars"
+AVATAR_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
+
+
+@app.on_event("startup")
+def ensure_review_moderation_column():
+    """Tự thêm cột reviews.moderation_status nếu DB chưa có."""
+    try:
+        conn = mysql.connector.connect(**MYSQL)
+    except mysql.connector.Error:
+        return
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=%s AND TABLE_NAME='reviews' AND COLUMN_NAME='moderation_status'",
+            (MYSQL["database"],),
+        )
+        if cur.fetchone()[0] == 0:
+            cur.execute(
+                "ALTER TABLE reviews ADD COLUMN moderation_status VARCHAR(20) NOT NULL DEFAULT 'clean' AFTER body"
+            )
+            conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.on_event("startup")
+def ensure_collection_tables():
+    """Tự tạo bảng danh sách con nếu DB chưa có."""
+    try:
+        conn = mysql.connector.connect(**MYSQL)
+    except mysql.connector.Error:
+        return
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS collections ("
+            "id INT AUTO_INCREMENT PRIMARY KEY, user_id VARCHAR(64) NOT NULL, "
+            "name VARCHAR(80) NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "UNIQUE KEY uk_col_user_name (user_id, name), "
+            "CONSTRAINT fk_col_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS collection_places ("
+            "collection_id INT NOT NULL, user_id VARCHAR(64) NOT NULL, place_id INT NOT NULL, "
+            "created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "PRIMARY KEY (collection_id, place_id), "
+            "CONSTRAINT fk_cp_col FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE, "
+            "CONSTRAINT fk_cp_place FOREIGN KEY (place_id) REFERENCES places(id) ON DELETE CASCADE"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+        )
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.on_event("startup")
+def start_ingredient_scan():
+    stop = Event()
+    worker = Thread(target=poll_missing_ingredients, args=(stop,), daemon=True,
+                    name="ingredient-scan")
+    app.state.ingredient_scan_stop = stop
+    app.state.ingredient_scan_worker = worker
+    worker.start()
+
+@app.on_event("startup")
+def ensure_place_menu_columns():
+    try:
+        conn = mysql.connector.connect(**MYSQL)
+    except mysql.connector.Error:
+        return
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=%s AND TABLE_NAME='places'",
+            (MYSQL["database"],),
+        )
+        have = {r[0].lower() for r in cur.fetchall()}
+        if not have:
+            return
+        if "phone" not in have:
+            cur.execute("ALTER TABLE places ADD COLUMN phone VARCHAR(60) NULL")
+        if "menu_notes" not in have:
+            cur.execute("ALTER TABLE places ADD COLUMN menu_notes TEXT NULL")
+        conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+@app.on_event("shutdown")
+def stop_ingredient_scan():
+    app.state.ingredient_scan_stop.set()
+    app.state.ingredient_scan_worker.join()
+
+
+def _public_user(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "email": row["email"],
+        "name": row["name"],
+        "avatar_url": row.get("avatar_url"),
+    }
+
+
+def _save_avatar_file(raw: bytes, user_id: str) -> str:
+    """Mở lại bằng Pillow (chặn file giả ảnh), cắt vuông 256x256, lưu JPEG."""
+    img = Image.open(io.BytesIO(raw))
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img = ImageOps.fit(img, (256, 256), Image.LANCZOS)
+    name = f"{user_id}_{int(time.time())}.jpg"
+    img.save(AVATAR_DIR / name, "JPEG", quality=88)
+    return f"/uploads/avatars/{name}"
+
+
+def _delete_avatar_file(url: Optional[str]):
+    if url and url.startswith("/uploads/avatars/"):
+        try:
+            (AVATAR_DIR / Path(url).name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+
+@app.get("/users/me")
+def get_me(user: dict = Depends(current_user)):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT id, email, name, avatar_url FROM users WHERE id=%s", (user["id"],))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Khong tim thay tai khoan")
+        return _public_user(row)
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/users/me/avatar")
+async def upload_avatar(file: UploadFile = File(...), user: dict = Depends(current_user)):
+    if not (file.content_type or "").startswith("image/"):
+        raise HTTPException(400, "Chi nhan file anh")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "File anh rong")
+    if len(raw) > 5 * 1024 * 1024:
+        raise HTTPException(400, "Anh toi da 5MB")
+    try:
+        new_url = await run_in_threadpool(_save_avatar_file, raw, user["id"])
+    except Exception:
+        raise HTTPException(400, "Khong doc duoc file anh (jpeg/png/webp)")
+
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT avatar_url FROM users WHERE id=%s", (user["id"],))
+        old = (cur.fetchone() or {}).get("avatar_url")
+        cur.execute("UPDATE users SET avatar_url=%s WHERE id=%s", (new_url, user["id"]))
+        conn.commit()
+        cur.execute("SELECT id, email, name, avatar_url FROM users WHERE id=%s", (user["id"],))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
+    _delete_avatar_file(old)
+    return {"ok": True, "user": _public_user(row)}
+
+
+@app.delete("/users/me/avatar")
+def reset_avatar(user: dict = Depends(current_user)):
+    """Về avatar mặc định."""
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT avatar_url FROM users WHERE id=%s", (user["id"],))
+        old = (cur.fetchone() or {}).get("avatar_url")
+        cur.execute("UPDATE users SET avatar_url=NULL WHERE id=%s", (user["id"],))
+        conn.commit()
+        cur.execute("SELECT id, email, name, avatar_url FROM users WHERE id=%s", (user["id"],))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
+    _delete_avatar_file(old)
+    return {"ok": True, "user": _public_user(row)}
+
+class NameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+@app.patch("/users/me")
+def update_me(body: NameIn, user: dict = Depends(current_user)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Ten khong duoc de trong")
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("UPDATE users SET name=%s WHERE id=%s", (name, user["id"]))
+        conn.commit()
+        cur.execute("SELECT id, email, name, avatar_url FROM users WHERE id=%s", (user["id"],))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Khong tim thay tai khoan")
+        return {"ok": True, "user": _public_user(row)}
+    finally:
+        cur.close()
+        conn.close()
+
+# ---------------------------------------------------------------- dinh vi dia chi
+GEO_UA = "hcmus-an-gi/1.0 (student project)"
+
+
+# Độ chính xác: house = tới số nhà/toà nhà; street = chỉ tới tuyến đường; area = phường/quận (rất lệch)
+PRECISION_RANK = {"house": 3, "street": 2, "area": 1}
+MAX_PLACE_FROM_CAMPUS_M = 3000  # quán cách cổng trường xa hơn -> kết quả định vị sai
+
+
+def _near_campus(lat: float, lng: float, campus: Optional[str]) -> bool:
+    gates = CAMPUS_GATES.get(campus or "", []) or [g for gs in CAMPUS_GATES.values() for g in gs]
+    return any(haversine(lat, lng, g["lat"], g["lng"]) <= MAX_PLACE_FROM_CAMPUS_M for g in gates)
+
+
+def _google_geocode(address: str) -> list[dict]:
+    """Google Geocoding API (chỉ khi có GOOGLE_MAPS_API_KEY trong .env server)."""
+    key = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
+    if not key:
+        return []
+    import requests
+
+    r = requests.get(
+        "https://maps.googleapis.com/maps/api/geocode/json",
+        params={"address": address, "key": key, "region": "vn", "language": "vi",
+                "bounds": "10.3,106.3|11.2,107.1"},
+        timeout=8,
+    )
+    data = r.json()
+    if data.get("status") not in ("OK", "ZERO_RESULTS"):
+        print(f"[GEOCODE] Google status={data.get('status')}")
+        return []
+    level = {"ROOFTOP": "house", "RANGE_INTERPOLATED": "house", "GEOMETRIC_CENTER": "street", "APPROXIMATE": "area"}
+    out = []
+    for res in data.get("results", []):
+        loc = res["geometry"]["location"]
+        prec = level.get(res["geometry"].get("location_type"), "area")
+        if prec == "street" and "route" not in res.get("types", []) and "street_address" not in res.get("types", []):
+            prec = "area"
+        out.append({"lat": loc["lat"], "lng": loc["lng"], "precision": prec, "provider": "google",
+                    "label": res.get("formatted_address", "")})
+    return out
+
+
+_last_nominatim = [0.0]
+
+
+_GENERIC_ADDR = {"hem", "ngo", "ngach", "kiet", "duong", "pho", "so", "phuong", "quan", "huyen", "thanh", "thanh pho",
+                 "tp", "ho", "chi", "minh", "hcm", "tphcm", "khu", "viet", "nam", "q", "p", "f"}
+
+
+def _addr_tokens(text: str) -> set[str]:
+    folded = unicodedata.normalize("NFD", text.lower())
+    folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn").replace("đ", "d")
+    return {t for t in re.findall(r"[a-z0-9]+", folded) if t not in _GENERIC_ADDR and not t.isdigit()}
+
+
+def _nominatim(q: str, original: Optional[str] = None) -> list[dict]:
+    """Nominatim (OSM), tối đa 1 request/giây theo chính sách sử dụng."""
+    import requests
+
+    wait = 1.1 - (time.time() - _last_nominatim[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last_nominatim[0] = time.time()
+    r = requests.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={"format": "jsonv2", "limit": 3, "countrycodes": "vn", "q": q, "addressdetails": 1,
+                "viewbox": "106.3,11.2,107.1,10.3", "bounded": 1},
+        headers={"User-Agent": GEO_UA, "Accept-Language": "vi"},
+        timeout=8,
+    )
+    r.raise_for_status()
+    out = []
+    for d in r.json():
+        addr = d.get("address") or {}
+        kind = d.get("addresstype") or d.get("type") or ""
+        if addr.get("house_number"):
+            prec = "house"
+        elif kind in ("building", "house", "amenity", "shop", "restaurant", "cafe", "fast_food", "tourism", "leisure"):
+            # Điểm POI có tên: chỉ tin khi tên POI trùng phần lớn từ khoá người dùng nhập
+            # (tránh "Ký túc xá khu A" khớp nhầm "Đình thần Linh Trung")
+            want = _addr_tokens((original or q).split(",")[0])
+            got_name = _addr_tokens(d.get("name") or "")
+            prec = "house" if want and len(want & got_name) >= max(1, (len(want) + 1) // 2) else "area"
+        elif kind in ("road", "street", "residential", "pedestrian", "footway", "service", "path", "living_street"):
+            prec = "street"
+        else:
+            prec = "area"
+        # Tên đường kết quả phải trùng tên đường người dùng nhập (vd "Phường 4" không được coi là số nhà 4)
+        first = (original or q).split(",")[0]
+        street_q = _addr_tokens(re.sub(r"^\s*(?:hẻm|hem|ngõ|ngách|kiệt)?\s*[\d/a-zA-Z]*\d[\d/a-zA-Z]*\s*", "", first, flags=re.I))
+        road = _addr_tokens(addr.get("road") or "")
+        if prec != "area" and street_q and road and not (street_q & road):
+            prec = "area"
+        out.append({"lat": float(d["lat"]), "lng": float(d["lon"]), "precision": prec, "provider": "nominatim",
+                    "label": d.get("display_name", "")})
+    return out
+
+
+def geocode_address(address: str, campus: Optional[str] = None) -> Optional[dict]:
+    """Địa chỉ -> {lat, lng, precision, provider, label} tốt nhất gần trường, hoặc None.
+    Thứ tự: Google Geocoding (nếu có key) -> Nominatim (đầy đủ, rồi rút gọn số hẻm/ngách).
+    Kết quả rút gọn bị hạ độ chính xác. Raise 503 nếu không gọi được dịch vụ nào."""
+    import requests
+
+    base = " ".join(address.split())
+    low = base.lower()
+    has_city = any(k in low for k in ("hồ chí minh", "ho chi minh", "hcm", "tphcm", "sài gòn", "sai gon"))
+    full = base + ("" if has_city else ", Thành phố Hồ Chí Minh")
+
+    candidates: list[dict] = []
+    net_errors = 0
+    try:
+        candidates += _google_geocode(full)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        print(f"[GEOCODE] Google lỗi: {exc}")
+
+    if not any(c["precision"] == "house" and _near_campus(c["lat"], c["lng"], campus) for c in candidates):
+        cleaned = re.sub(r"\b(\d+)[A-Za-z]?(?:\s*[/\\]\s*\d+[A-Za-z]?)+", r"\1", base)  # 12/3/4 -> 12
+        suffix = "" if has_city else ", Thành phố Hồ Chí Minh"
+        tries = [(full, False)]
+        if cleaned != base:
+            tries.append((cleaned + suffix, True))
+        # rút gọn dần (bỏ số nhà/hẻm ở đầu) để vẫn có vị trí GỢI Ý cho bước ghim bản đồ
+        parts = [x.strip() for x in cleaned.split(",") if x.strip()]
+        for i in (1, 2):
+            if len(parts) > i:
+                tries.append((", ".join(parts[i:]) + suffix, True))
+        for q, reduced in tries:
+            try:
+                got = _nominatim(q, base)
+            except (requests.RequestException, ValueError) as exc:
+                print(f"[GEOCODE] Nominatim lỗi: {exc}")
+                net_errors += 1
+                continue
+            for c in got:
+                if reduced and c["precision"] == "house":
+                    c["precision"] = "street"  # đã bỏ số hẻm -> chỉ còn đúng tới đường
+                candidates.append(c)
+            if any(c["precision"] == "house" for c in got) or any(_near_campus(c["lat"], c["lng"], campus) for c in candidates):
+                break
+        if net_errors == len(tries) and not candidates:
+            raise HTTPException(503, "Không gọi được dịch vụ định vị địa chỉ. Kiểm tra mạng.")
+
+    near = [c for c in candidates if _near_campus(c["lat"], c["lng"], campus)]
+    if not near:
+        return None
+    return max(near, key=lambda c: (PRECISION_RANK[c["precision"]], c["provider"] == "google"))
+
+
+_GOOGLE_HOST = re.compile(r"(^|\.)google\.[a-z.]+$")
+_SHORT_HOSTS = ("maps.app.goo.gl", "goo.gl")
+_COORD_PATTERNS = [
+    r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)",  # ghim cua dia diem (chinh xac nhat)
+    r"@(-?\d+\.\d+),(-?\d+\.\d+)",
+    r"[?&](?:q|ll|query|destination|center)=(-?\d+\.\d+),\s*(-?\d+\.\d+)",
+]
+
+
+def _is_google_host(host: Optional[str]) -> bool:
+    h = (host or "").lower()
+    return h in _SHORT_HOSTS or bool(_GOOGLE_HOST.search(h))
+
+
+def _parse_coords(url: str):
+    text = urllib.parse.unquote(url)
+    for pat in _COORD_PATTERNS:
+        m = re.search(pat, text)
+        if m:
+            lat, lng = float(m.group(1)), float(m.group(2))
+            if 8 <= lat <= 24 and 102 <= lng <= 110:  # trong khoang Viet Nam
+                return lat, lng
+    return None
+
+
+def coords_from_maps_url(url: str):
+    """Link Google Maps (day du hoac rut gon maps.app.goo.gl) -> (lat, lng) hoac None."""
+    url = url.strip()
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https") or not _is_google_host(u.hostname):
+        return None
+    got = _parse_coords(url)
+    if got:
+        return got
+    if (u.hostname or "").lower() in _SHORT_HOSTS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 hcmus-an-gi"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                final = r.geturl()
+            if _is_google_host(urllib.parse.urlparse(final).hostname):
+                return _parse_coords(final)
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            return None
+    return None
+
+
+
+
+def resolve_location(address: str, lat, lng, maps_url: Optional[str] = None, campus: Optional[str] = None):
+    """Trả về (lat, lng, approx, source). Ưu tiên: ghim trên bản đồ > link Google Maps > địa chỉ.
+    Địa chỉ chỉ định vị được tới tuyến đường/khu vực -> 422 code=needs_pin kèm vị trí gợi ý,
+    frontend mở bản đồ để người dùng ghim đúng chỗ (không lưu toạ độ gần đúng)."""
+    def check(la: float, ln: float, what: str):
+        if not _near_campus(la, ln, campus):
+            raise HTTPException(422, f"Vị trí {what} cách trường hơn {MAX_PLACE_FROM_CAMPUS_M // 1000} km — kiểm tra lại.")
+
+    if lat is not None and lng is not None:
+        check(lat, lng, "đã ghim")
+        return lat, lng, False, "client"
+    if maps_url and maps_url.strip():
+        got = coords_from_maps_url(maps_url)
+        if not got:
+            raise HTTPException(
+                422,
+                "Không đọc được toạ độ từ link Google Maps. Hãy dán link đầy đủ của quán "
+                "(Chia sẻ > Sao chép liên kết) hoặc ghim vị trí trên bản đồ.",
+            )
+        check(got[0], got[1], "trong link Google Maps")
+        return got[0], got[1], False, "maps_link"
+    got = geocode_address(address, campus)
+    if not got:
+        raise HTTPException(
+            422,
+            {"code": "needs_pin", "message": "Không định vị được địa chỉ này gần trường. "
+             "Hãy ghim vị trí quán trên bản đồ hoặc dán link Google Maps.", "lat": None, "lng": None,
+             "precision": None},
+        )
+    if got["precision"] != "house":
+        raise HTTPException(
+            422,
+            {"code": "needs_pin",
+             "message": ("Địa chỉ chỉ định vị được tới tuyến đường" if got["precision"] == "street"
+                         else "Địa chỉ chỉ định vị được tới phường/quận")
+             + " — vị trí có thể lệch vài trăm mét. Hãy ghim đúng cửa quán trên bản đồ (đã đặt sẵn ở vị trí gợi ý).",
+             "lat": got["lat"], "lng": got["lng"], "precision": got["precision"]},
+        )
+    return got["lat"], got["lng"], False, f"address:{got['provider']}"
+
+
+class GeocodeIn(BaseModel):
+    address: str = Field(min_length=4, max_length=255)
+    campus: Literal["q5", "lang"]
+
+
+@app.post("/geocode")
+def geocode_preview(body: GeocodeIn):
+    """Xem trước vị trí của địa chỉ (để người dùng kiểm tra/ghim lại trước khi gửi)."""
+    got = geocode_address(body.address, body.campus)
+    if not got:
+        return {"found": False}
+    return {"found": True, **got}
+
+
+def derive_prices(pmin, pmax, dishes):
+    """Bo trong gia -> lay min/max tu gia cac mon AI doc duoc (khong co thi 0 = chua ro)."""
+    prices = [d.price for d in dishes if d.price is not None and d.price > 0]
+    lo = pmin if pmin is not None else (min(prices) if prices else 0)
+    hi = pmax if pmax is not None else (max(prices) if prices else lo)
+    return lo, max(hi, lo)
+
+def _parse_ings(v) -> list[str]:
+    if not v:
+        return []
+    if isinstance(v, (bytes, bytearray)):
+        v = v.decode("utf-8")
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return []
+    return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
+
+
+def _clean_ings(items) -> list[str]:
+    seen, out = set(), []
+    for x in items or []:
+        s = str(x).strip().lower()[:60]
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out[:20]
+
+def fetch_menu(cur, place_ids):
+    """Load menu rows from the canonical dishes table."""
+    dishes: dict[int, list] = {}
+    meta: dict[int, dict] = {}
+    if not place_ids:
+        return dishes, meta
+    fmt = ",".join(["%s"] * len(place_ids))
+    try:
+        cur.execute(
+            f"SELECT id, place_id, name, price, description, image_url, ingredients "
+            f"FROM dishes WHERE place_id IN ({fmt}) AND is_available = 1 ORDER BY id",
+            list(place_ids),
+        )
+        for d in cur.fetchall():
+            dishes.setdefault(d["place_id"], []).append(
+                {
+                    "id": d["id"],
+                    "name": d["name"],
+                    "category": None,
+                    "price": d["price"],
+                    "note": d["description"],
+                    "ingredients": _parse_ings(d["ingredients"]),
+                    "image_url": d["image_url"],
+                }
+            )
+    except Exception:
+        pass
+    try:
+        cur.execute(
+            f"SELECT id, phone, menu_notes FROM places WHERE id IN ({fmt})",
+            list(place_ids),
+        )
+        for r in cur.fetchall():
+            if r["phone"] or r["menu_notes"]:
+                meta[r["id"]] = {"phone": r["phone"], "hours": None, "notes": r["menu_notes"]}
+    except Exception:
+        pass
+    # Phone and free-form menu metadata are not part of the canonical schema.
+    return dishes, meta
+
+
+from services.dish_match import any_dish_matches
+from services.walking import CAMPUS_GATES, campus_distances, origin_distances, gate_by_id
+
+# Toạ độ gốc = cổng chính của từng cơ sở (OSM). Khoảng cách thật tính theo cổng gần nhất (services/walking.py).
+# Cũ: "lang" = (10.87005, 106.8004) nằm cạnh ĐH CNTT, lệch ~750 m so với HCMUS Linh Trung.
+CAMPUSES = {
+    "q5": {"lat": CAMPUS_GATES["q5"][0]["lat"], "lng": CAMPUS_GATES["q5"][0]["lng"], "short": "Quan 5"},
+    "lang": {"lat": CAMPUS_GATES["lang"][0]["lat"], "lng": CAMPUS_GATES["lang"][0]["lng"], "short": "Lang DH"},
+}
+
+
+def get_conn():
+    try:
+        return mysql.connector.connect(**MYSQL)
+    except mysql.connector.Error as e:
+        raise HTTPException(503, f"MySQL khong ket noi duoc: {e}")
+
+
+def haversine(a_lat, a_lng, b_lat, b_lng):
+    r = 6371000.0
+    d_lat = math.radians(b_lat - a_lat)
+    d_lng = math.radians(b_lng - a_lng)
+    s = (
+        math.sin(d_lat / 2) ** 2
+        + math.cos(math.radians(a_lat))
+        * math.cos(math.radians(b_lat))
+        * math.sin(d_lng / 2) ** 2
+    )
+    return 2 * r * math.asin(min(1.0, math.sqrt(s)))
+
+
+def make_token(user_id: str, email: str, ev: bool = False) -> str:
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "ev": ev,
+        "exp": datetime.utcnow() + timedelta(days=7),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+
+
+class SignUpIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=6)
+    name: str = Field(min_length=1, max_length=120)
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+@app.post("/auth/signup")
+def signup(body: SignUpIn):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT id FROM users WHERE email = %s", (body.email.lower(),))
+        if cur.fetchone():
+            raise HTTPException(400, "Email da duoc dung")
+        uid = str(uuid.uuid4())
+        cur.execute(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (%s, %s, %s, %s)",
+            (uid, body.email.lower(), body.name.strip(), hash_password(body.password)),
+        )
+        conn.commit()
+        token = make_token(uid, body.email.lower())
+        return {
+            "token": token,
+            "user": {"id": uid, "email": body.email.lower(), "name": body.name.strip(), "avatar_url": None},
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/auth/login")
+def login(body: LoginIn):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT * FROM users WHERE email = %s", (body.email.lower(),))
+        row = cur.fetchone()
+        if not row or not verify_password(body.password, row["password_hash"]):
+            raise HTTPException(401, "Email hoac mat khau sai")
+        token = make_token(row["id"], row["email"], bool(row.get("email_verified")))
+        return {
+            "token": token,
+            "user": {
+                **_public_user(row),
+                "email_verified": bool(row.get("email_verified")),
+            },
+        }
+    finally:
+        cur.close()
+        conn.close()
+class FirebaseIn(BaseModel):
+    id_token: str
+GOOGLE_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
+
+
+def _find_google_place_id(name: str, address: str, lat: float, lng: float) -> Optional[str]:
+    r = httpx.post(
+        "https://places.googleapis.com/v1/places:searchText",
+        headers={"X-Goog-Api-Key": GOOGLE_KEY, "X-Goog-FieldMask": "places.id"},
+        json={
+            "textQuery": f"{name} {address}",
+            "languageCode": "vi",
+            "locationBias": {"circle": {"center": {"latitude": lat, "longitude": lng}, "radius": 200.0}},
+        },
+        timeout=8,
+    )
+    r.raise_for_status()
+    places = r.json().get("places") or []
+    return places[0]["id"] if places else None
+
+
+@app.get("/places/{place_id}/google-reviews")
+def google_reviews(place_id: int):
+    if not GOOGLE_KEY:
+        raise HTTPException(503, "Chua cau hinh GOOGLE_MAPS_API_KEY")
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT name, address, lat, lng, google_place_id FROM places WHERE id=%s", (place_id,))
+        p = cur.fetchone()
+        if not p:
+            raise HTTPException(404, "Khong tim thay quan")
+        gid = p["google_place_id"]
+        if not gid:
+            gid = _find_google_place_id(p["name"], p["address"].split(" | ")[0], float(p["lat"]), float(p["lng"]))
+            if not gid:
+                return {"found": False, "reviews": []}
+            cur.execute("UPDATE places SET google_place_id=%s WHERE id=%s", (gid, place_id))
+            conn.commit()
+    finally:
+        cur.close()
+        conn.close()
+
+    r = httpx.get(
+        f"https://places.googleapis.com/v1/places/{gid}",
+        headers={
+            "X-Goog-Api-Key": GOOGLE_KEY,
+            "X-Goog-FieldMask": "rating,userRatingCount,googleMapsUri,reviews",
+        },
+        params={"languageCode": "vi"},
+        timeout=8,
+    )
+    r.raise_for_status()
+    d = r.json()
+    return {
+        "found": True,
+        "rating": d.get("rating"),
+        "count": d.get("userRatingCount"),
+        "url": d.get("googleMapsUri"),
+        "reviews": [
+            {
+                "author": (x.get("authorAttribution") or {}).get("displayName"),
+                "rating": x.get("rating"),
+                "when": x.get("relativePublishTimeDescription"),
+                "text": ((x.get("text") or {}).get("text")),
+            }
+            for x in d.get("reviews", [])
+        ],
+    }
+
+@app.post("/auth/firebase")
+def firebase_login(body: FirebaseIn):
+    try:
+        d = fb_auth.verify_id_token(body.id_token, clock_skew_seconds=10)
+    except Exception as e:
+            print("[FIREBASE VERIFY ERROR]", type(e).__name__, e)
+            raise HTTPException(401, "Token Firebase không hợp lệ")
+    uid, email = d["uid"], (d.get("email") or "").lower()
+    fb_name = d.get("name") or email.split("@")[0]
+    ev = bool(d.get("email_verified"))
+    conn = get_conn(); cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT id, name, avatar_url FROM users WHERE firebase_uid=%s", (uid,))
+        row = cur.fetchone()
+        if not row:
+            cur.execute("SELECT id, name, avatar_url FROM users WHERE email=%s", (email,))
+            legacy = cur.fetchone()
+            if legacy:
+                if not ev:
+                    raise HTTPException(403, "Hay xac minh email truoc khi lien ket tai khoan cu")
+                row = legacy
+        if row:
+            user_id = row["id"]
+            name = row["name"] or fb_name          # ưu tiên tên trong DB
+            avatar_url = row.get("avatar_url")
+            cur.execute("UPDATE users SET firebase_uid=%s, email_verified=%s WHERE id=%s", (uid, ev, user_id))
+        else:
+            user_id = str(uuid.uuid4())
+            name, avatar_url = fb_name, None
+            cur.execute("INSERT INTO users (id,email,name,password_hash,firebase_uid,email_verified) "
+                        "VALUES (%s,%s,%s,'',%s,%s)", (user_id, email, name, uid, ev))
+        conn.commit()
+        return {"token": make_token(user_id, email, ev),
+                "user": {"id": user_id, "email": email, "name": name,
+                         "avatar_url": avatar_url, "email_verified": ev}}
+    finally:
+        cur.close(); conn.close()
+_catalog_names: dict[str, tuple[str, ...]] = {}
+
+
+@app.get("/places")
+def list_places(
+   campus: str = "q5",
+    budget: Optional[int] = None,
+    radius_m: Optional[int] = None,
+    food: Optional[str] = None,
+    cuisine: Optional[str] = None,
+
+):
+    if campus not in CAMPUSES:
+        raise HTTPException(400, "campus phai la q5 hoac lang")
+    origin = CAMPUSES[campus]
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        sql = (
+            "SELECT id, name, campus, lat, lng, alley_entrance_lat, alley_entrance_lng, "
+            "price_min, price_max, cuisine, address, hours_text AS hours "
+            "FROM places WHERE campus = %s AND is_active = 1"
+        )
+        params: list[Any] = [campus]
+        if budget is not None:
+            sql += " AND price_min <= %s"
+            params.append(budget)
+
+        food_target = food or cuisine
+        cur.execute(sql, tuple(params))
+        rows = cur.fetchall()
+        dish_names: dict[int, list[str]] = {}
+        if rows:
+            fmt = ",".join(["%s"] * len(rows))
+            try:
+                cur.execute(
+                    f"SELECT place_id, name FROM dishes "
+                    f"WHERE place_id IN ({fmt}) AND is_available = 1",
+                    [r["id"] for r in rows],
+                )
+                for d in cur.fetchall():
+                    dish_names.setdefault(d["place_id"], []).append(d["name"])
+            except Exception:
+                pass
+        if food_target:
+            # Khớp theo NGUYÊN TỪ + tôn trọng dấu (services/dish_match.py) trên tên quán, loại hình VÀ thực đơn.
+            # "phở" không còn ra "phô mai", "cơm" không ra "cốm", "mì" không ra "bánh mì".
+            def _hay(r):
+                return [r["name"], r.get("cuisine") or "", *dish_names.get(r["id"], [])]
+            exact_phrases, fallback_tokens = extract_search_keywords(food_target)
+            phrases = exact_phrases or [food_target.strip()]
+            hit = [r for r in rows if any(any_dish_matches(ph, _hay(r)) for ph in phrases)]
+            # Cụm đầy đủ ra 0 quán -> nới sang từng từ đơn (VD "bún bò xào" -> "bún", "bò", "xào")
+            if not hit and fallback_tokens:
+                hit = [r for r in rows if any(any_dish_matches(tk, _hay(r)) for tk in fallback_tokens)]
+            rows = hit
+    finally:
+        cur.close()
+        conn.close()
+
+    if budget is None and not food_target:
+        _catalog_names[campus] = tuple({row["name"] for row in rows} |
+                                       {name for menu in dish_names.values() for name in menu})
+
+    # Quãng ĐI BỘ thật từ cổng gần nhất (cache MySQL); OSRM lỗi -> chim bay, kind="straight"
+    walk: dict[int, dict] = {}
+    if rows:
+        conn = get_conn()
+        try:
+            walk = campus_distances(conn, campus, rows)
+        except Exception as exc:  # không để lỗi định tuyến làm hỏng danh sách quán
+            print(f"[WALK] {type(exc).__name__}: {exc}")
+        finally:
+            conn.close()
+
+    out = []
+    for p in rows:
+        lat, lng = float(p["lat"]), float(p["lng"])
+        w = walk.get(p["id"])
+        meters = w["meters"] if w else haversine(origin["lat"], origin["lng"], lat, lng)
+        if radius_m is not None and meters > radius_m:
+            continue
+        out.append(
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "campus": p["campus"],
+                "lat": lat,
+                "lng": lng,
+                "price_min": int(p["price_min"]), 
+                "price_max": int(p["price_max"]),
+                "cuisine": p["cuisine"],
+                "address": p["address"],
+                "hours": p["hours"],
+                "meters": round(meters),
+                "distance_kind": w["kind"] if w else "straight",
+                "gate_id": w["gate"] if w else None,
+                "dish_names": dish_names.get(p["id"], []),
+            }
+        )
+    out.sort(key=lambda x: x["meters"])
+    return out
+
+class DistancesIn(BaseModel):
+    campus: Literal["q5", "lang"]
+    origin_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    origin_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    place_ids: Optional[list[int]] = Field(default=None, max_length=500)
+
+
+@app.get("/campuses")
+def list_campuses():
+    """Cổng trường (OSM) dùng làm điểm xuất phát khi chưa có GPS."""
+    return {k: {"gates": v} for k, v in CAMPUS_GATES.items()}
+
+
+@app.post("/distances")
+def walking_distances(body: DistancesIn):
+    """Quãng đi bộ thật tới các quán của 1 cơ sở.
+    Không gửi origin (hoặc origin là cổng trường) -> tính từ cổng GẦN NHẤT, có cache.
+    Gửi origin GPS -> tính từ vị trí đó (cache ngắn hạn trong RAM)."""
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        sql = ("SELECT id, lat, lng, alley_entrance_lat, alley_entrance_lng FROM places "
+               "WHERE campus=%s AND is_active=1")
+        params: list[Any] = [body.campus]
+        if body.place_ids:
+            sql += f" AND id IN ({','.join(['%s'] * len(body.place_ids))})"
+            params += body.place_ids
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+        cur.close()
+        gps = body.origin_lat is not None and body.origin_lng is not None
+        if gps:
+            if haversine(body.origin_lat, body.origin_lng, CAMPUSES[body.campus]["lat"], CAMPUSES[body.campus]["lng"]) > 15000:
+                raise HTTPException(400, "Vị trí cách trường hơn 15 km")
+            res = origin_distances(conn, body.campus, body.origin_lat, body.origin_lng, rows)
+        else:
+            res = campus_distances(conn, body.campus, rows)
+    finally:
+        conn.close()
+    return {
+        "campus": body.campus,
+        "origin": "gps" if gps else "gate",
+        "items": [
+            {"place_id": pid, "meters": v["meters"], "seconds": v["seconds"], "kind": v["kind"],
+             "via_alley": v["via_alley"], "gate": gate_by_id(v["gate"])}
+            for pid, v in sorted(res.items(), key=lambda kv: kv[1]["meters"])
+        ],
+    }
+
+
+class ReviewIn(BaseModel):
+    place_id: int
+    rating: int = Field(ge=1, le=5)
+    body: str = Field(min_length=4, max_length=500)
+
+
+# Tầng 1 chỉ chặn từ CHẮC CHẮN tục/xúc phạm. Câu chê quán (dở, mặn, đắt, "lừa đảo" tính tiền) để Gemini xét.
+_TOXIC_ALWAYS = {
+    "đm", "dm", "đkm", "dkm", "đcm", "dcm", "vcl", "vkl", "vl", "cc", "clm", "đéo", "lồn", "cặc", "buồi",
+    "địt", "đĩ", "shit", "fuck", "fucking", "wtf",
+}
+_TOXIC_PHRASES = ("súc vật", "mất dạy", "khốn nạn", "chết tiệt", "óc chó", "đồ chó")
+# Viết che: đ**, đ.m, d.m, đ m, f*ck, sh*t
+_TOXIC_MASKED = re.compile(r"(?<!\w)(?:đ\W*m(?!\w)|d\.m(?!\w)|đ\*+|f\*+ck|sh\*+t|c\*+c|l\*+n)", re.I)
+# Từ chỉ tục khi viết CÓ DẤU; bản không dấu trùng từ thường (ngủ/ngu, lớn/lồn, cắt/cút, buổi/buồi, các/cặc, đẹo...)
+_TOXIC_IF_ACCENTED_TEXT = {"ngu", "cút"}
+_SPAM_PATTERNS = [
+    r"(https?://|www\.|\.com\b|\.vn\b|\.net\b|t\.me/|zalo\.me/)",  # link quảng cáo
+    r"(0\d{9,10}|\+84\d{9,10})",                                  # số điện thoại
+    r"(.)\1{6,}",                                                  # lặp 1 ký tự >= 7 lần (vd: aaaaaaa); "ngonnnn" vẫn ok
+    r"^[^a-zA-ZÀ-ỹ0-9]+$",                                         # chỉ toàn ký tự đặc biệt/emoji
+]
+
+
+def _has_vietnamese_marks(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Mn" for ch in unicodedata.normalize("NFD", text)) or "đ" in text.lower()
+
+
+def classify_review_moderation(text: str) -> str:
+    """Trả về 'clean' | 'spam' | 'toxic' (Tầng 1: Rule/Regex -> Tầng 2: Gemini Flash)."""
+    raw = text.strip()
+    low = unicodedata.normalize("NFC", raw.lower())
+
+    # Tầng 1: Lọc nhanh Toxic & Spam rõ ràng
+    tokens = set(re.findall(r"\w+", low))
+    if tokens & _TOXIC_ALWAYS or any(ph in low for ph in _TOXIC_PHRASES) or _TOXIC_MASKED.search(low):
+        return "toxic"
+    if tokens & _TOXIC_IF_ACCENTED_TEXT and _has_vietnamese_marks(low.replace("ngu", "").replace("cút", "")):
+        return "toxic"
+
+    for pat in _SPAM_PATTERNS:
+        if re.search(pat, low):
+            return "spam"
+
+    # Chuỗi vô nghĩa toàn phụ âm kiểu "asdfghjkl" hoặc toàn số "123456"
+    letters = re.sub(r"[^a-zA-ZÀ-ỹ]", "", low)
+    if len(letters) < 2:
+        return "spam"
+
+    # Tầng 2: Gọi Gemini phân loại ngữ nghĩa (nếu có GEMINI_API_KEY)
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if api_key:
+        prompt = (
+            "Phân loại bình luận đánh giá quán ăn sau đây thành ĐÚNG 1 nhãn: CLEAN, SPAM hoặc TOXIC.\n"
+            "- CLEAN: Nhận xét về món ăn, giá cả, phục vụ, không gian (LƯU Ý: chê quán dở, mặn, mắc, phục vụ chậm, dơ vẫn là CLEAN).\n"
+            "- SPAM: Quảng cáo, chứa link/SĐT, ký tự vô nghĩa, nội dung không liên quan đến ăn uống.\n"
+            "- TOXIC: Chửi thề, xúc phạm nhân phẩm, thù ghét, đe dọa.\n"
+            "Chỉ trả lời đúng 1 từ: CLEAN hoặc SPAM hoặc TOXIC.\n"
+            f"Bình luận: {raw}"
+        )
+        try:
+            r = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite')}:generateContent?key={api_key}",
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=5.0,
+            )
+            if r.status_code == 200:
+                ans = (
+                    r.json()
+                    .get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                    .lower()
+                )
+                for label in ("toxic", "spam", "clean"):
+                    if label in ans:
+                        return label
+        except Exception:
+            pass
+
+    return "clean"
+
+
+@app.get("/reviews")
+def list_reviews(place_id: Optional[int] = None):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        if place_id:
+            cur.execute(
+                "SELECT r.id, r.place_id, r.rating, r.body, "
+                "COALESCE(r.moderation_status, 'clean') AS moderation_status, "
+                "r.created_at, u.name AS author_name "
+                "FROM reviews r JOIN users u ON u.id = r.user_id WHERE r.place_id = %s "
+                "ORDER BY r.id DESC LIMIT 50",
+                (place_id,),
+            )
+        else:
+            cur.execute(
+                "SELECT r.id, r.place_id, r.rating, r.body, "
+                "COALESCE(r.moderation_status, 'clean') AS moderation_status, "
+                "r.created_at, u.name AS author_name "
+                "FROM reviews r JOIN users u ON u.id = r.user_id ORDER BY r.id DESC LIMIT 100"
+            )
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/reviews")
+def add_review(body: ReviewIn, user: dict = Depends(verified_user)):
+    clean_body = body.body.strip()
+    status = classify_review_moderation(clean_body)
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO reviews (place_id, user_id, rating, body, moderation_status) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (body.place_id, user["id"], body.rating, clean_body, status),
+        )
+        conn.commit()
+        return {"ok": True, "moderation_status": status}
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.get("/saves")
+def list_saves(user: dict = Depends(current_user)):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT place_id FROM saves WHERE user_id = %s", (user["id"],))
+        return [r["place_id"] for r in cur.fetchall()]
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/saves/{place_id}")
+def toggle_save(place_id: int, user: dict = Depends(current_user)):
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT 1 FROM saves WHERE user_id = %s AND place_id = %s",
+            (user["id"], place_id),
+        )
+        if cur.fetchone():
+            cur.execute(
+                "DELETE FROM saves WHERE user_id = %s AND place_id = %s",
+                (user["id"], place_id),
+            )
+            conn.commit()
+            return {"saved": False}
+        cur.execute(
+            "INSERT INTO saves (user_id, place_id) VALUES (%s, %s)",
+            (user["id"], place_id),
+        )
+        conn.commit()
+        return {"saved": True}
+    finally:
+        cur.close()
+        conn.close()
+
+class CollectionIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+@app.get("/collections")
+def list_collections(user: dict = Depends(current_user)):
+    conn = get_conn(); cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute("SELECT id, name FROM collections WHERE user_id=%s ORDER BY id", (user["id"],))
+        cols = cur.fetchall()
+        cur.execute("SELECT collection_id, place_id FROM collection_places WHERE user_id=%s", (user["id"],))
+        by_col: dict[int, list[int]] = {}
+        for r in cur.fetchall():
+            by_col.setdefault(r["collection_id"], []).append(r["place_id"])
+        return [{**c, "place_ids": by_col.get(c["id"], [])} for c in cols]
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/collections")
+def create_collection(body: CollectionIn, user: dict = Depends(current_user)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Ten danh sach khong duoc de trong")
+    conn = get_conn(); cur = conn.cursor()
+    try:
+        try:
+            cur.execute("INSERT INTO collections (user_id, name) VALUES (%s,%s)", (user["id"], name))
+        except mysql.connector.IntegrityError:
+            raise HTTPException(400, "Ten danh sach da ton tai")
+        conn.commit()
+        return {"id": cur.lastrowid, "name": name, "place_ids": []}
+    finally:
+        cur.close(); conn.close()
+
+
+@app.delete("/collections/{collection_id}")
+def delete_collection(collection_id: int, user: dict = Depends(current_user)):
+    conn = get_conn(); cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM collections WHERE id=%s AND user_id=%s", (collection_id, user["id"]))
+        conn.commit()
+        return {"ok": True}   # quán vẫn còn trong danh sách lớn
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/collections/{collection_id}/places/{place_id}")
+def toggle_in_collection(collection_id: int, place_id: int, user: dict = Depends(current_user)):
+    conn = get_conn(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT 1 FROM collections WHERE id=%s AND user_id=%s", (collection_id, user["id"]))
+        if not cur.fetchone():
+            raise HTTPException(404, "Khong tim thay danh sach")
+        cur.execute("SELECT 1 FROM collection_places WHERE collection_id=%s AND place_id=%s",
+                    (collection_id, place_id))
+        if cur.fetchone():
+            cur.execute("DELETE FROM collection_places WHERE collection_id=%s AND place_id=%s",
+                        (collection_id, place_id))
+            conn.commit()
+            return {"in": False}
+        cur.execute("SELECT 1 FROM saves WHERE user_id=%s AND place_id=%s", (user["id"], place_id))
+        if not cur.fetchone():
+            raise HTTPException(400, "Hay luu quan truoc khi them vao danh sach con")
+        cur.execute("INSERT INTO collection_places (collection_id, user_id, place_id) VALUES (%s,%s,%s)",
+                    (collection_id, user["id"], place_id))
+        conn.commit()
+        return {"in": True}
+    finally:
+        cur.close(); conn.close()
+
+class HistoryIn(BaseModel):
+    campus: str
+    budget: Optional[int]
+    radius_m: Optional[int]
+    query: str
+
+
+@app.get("/history")
+def list_history(user: dict = Depends(current_user)):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            "SELECT id, campus, budget, radius_m, required_dish, query_text AS query, result_count, created_at FROM search_history "
+            "WHERE user_id = %s ORDER BY id DESC LIMIT 10",
+            (user["id"],),
+        )
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/history")
+def add_history(body: HistoryIn, user: dict = Depends(current_user)):
+    if body.campus not in CAMPUSES:
+        raise HTTPException(400, "campus khong hop le")
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO search_history (user_id, campus, budget, radius_m, query_text) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (user["id"], body.campus, body.budget, body.radius_m, body.query[:300]),
+        )
+        # Chỉ giữ 10 lần tìm mới nhất của user, xóa các lần cũ hơn
+        cur.execute(
+            "DELETE FROM search_history WHERE user_id = %s AND id NOT IN ("
+            "  SELECT id FROM ("
+            "    SELECT id FROM search_history WHERE user_id = %s ORDER BY id DESC LIMIT 10"
+            "  ) AS keep_rows"
+            ")",
+            (user["id"], user["id"]),
+        )
+        conn.commit()
+        return {"ok": True}
+    finally:
+        cur.close()
+        conn.close()
+
+
+CAMPUS_Q5 = re.compile(r"\bquan\s*5(?!\d)|\bq\.?\s*5(?!\d)|nguyen van cu|\bnvc\b", re.I)
+CAMPUS_LANG = re.compile(r"lang|linh trung|thu duc", re.I)
+def normalize_text(text: str) -> str:
+    text = text.lower().replace("đ", "d")
+
+    text = unicodedata.normalize("NFD", text)
+
+    text = "".join(
+        char
+        for char in text
+        if unicodedata.category(char) != "Mn"
+    )
+
+    return text
+
+def parse_radius(text: str):
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(km|m|met)\b", text, re.I)
+    if not m:
+        return None
+    n = float(m.group(1).replace(",", "."))
+    meters = int(n * 1000) if m.group(2).lower() == "km" else int(n)
+    return meters if meters > 0 else None
+
+
+
+class ChatBody(BaseModel):
+    message: str
+    campus: Optional[str] = None
+    budget: Optional[int] = None  # Upper bound in VND
+    budget_min: Optional[int] = None
+    budget_unlimited: bool = False
+    budget_is_default: Optional[bool] = False
+    radius_m: Optional[int] = None
+    radius_unlimited: bool = False
+    radius_is_default: Optional[bool] = False
+    food_name: Optional[str] = None
+    place_name: Optional[str] = None
+    preference: Optional[str] = None
+    cuisine: Optional[str] = None
+    keywords: list[str] = Field(default_factory=list)
+    allergies: list[str] = Field(default_factory=list)  # <-- THÊM DÒNG NÀY
+    suggested_foods: list[str] = Field(default_factory=list)
+    distance_mode: Literal["radius", "walking"] = "walking"  # mặc định quãng đi bộ thật; "radius" khi người dùng nói "đường chim bay"
+    sort_order: Optional[Literal["near", "price_asc", "price_desc"]] = None
+    open_at: Optional[int] = Field(default=None, ge=0, lt=1440)
+    pending_action: Optional[Literal["confirm_emotion_search"]] = None
+    # Emotion context
+    emotion: Optional[dict] = None
+    emotion_turn: Optional[int] = None
+    turn_count: Optional[int] = None
+
+
+def _build_emotion_reply(intent: dict) -> tuple[Optional[str], list[str]]:
+    """
+    Tạo câu trả lời cảm xúc nếu intent là emotion_based_food_suggestion.
+    Trả về None nếu không cần trả lời cảm xúc.
+    """
+    emotion = intent.get("emotion")
+    if not emotion or not isinstance(emotion, dict):
+        return None, []
+
+    category = emotion.get("category")
+
+    suggestions = {
+        "sadness": ("Ngày buồn thế này, một tô phở nóng hay chút súp nghe cũng dễ chịu.", ["phở", "súp"]),
+        "stress": ("Chạy deadline căng thật. Bạn có thể thử một tô bún hoặc một phần cơm cho bữa này.", ["bún", "cơm"]),
+        "tiredness": ("Mệt rồi thì mình nghĩ tới món dễ ăn như phở hoặc cơm nóng.", ["phở", "cơm"]),
+        "happiness": ("Vui vậy thì thử bánh xèo để đổi vị nha!", ["bánh xèo"]),
+        "celebration": ("Chúc mừng bạn nhé! Một bữa lẩu nghe hợp với dịp tự thưởng này.", ["lẩu"]),
+        "boredom": ("Nếu muốn đổi vị một chút, bạn thử bánh mì hoặc một tô bún nhé.", ["bánh mì", "bún"]),
+        "comfort": ("Nếu muốn ăn gì ấm bụng, bạn thử cháo hoặc súp nhé.", ["cháo", "súp"]),
+    }
+    return suggestions.get(category, (None, []))
+
+
+
+def _resolve_search_offer(message: str):
+    """Return the decision and any search details following a confirmation."""
+    clean = unicodedata.normalize("NFC", message).strip().rstrip(".!? ").strip()
+    normalized = normalize_text(clean)
+    polite = r"(?:\s+(?:a|nhe|nha|di|luon))*"
+    if re.fullmatch(r"(?:khong(?: muon| can)?|ko|k|thoi|khoi|no(?: thanks)?|nope)" + polite, normalized):
+        return "decline", ""
+    replacement = re.match(r"^(?:khong|ko|k|thoi)\s*[,;:]\s*(?=\S)", normalized)
+    if replacement:
+        return "replace", clean[replacement.end():]
+    yes = r"(?:(?:minh|toi)\s+)?(?:co|muon|yes|yeah|yep|sure|ok(?:ay)?|dong y|duoc|u|uh|vang|da)" + polite
+    if re.fullmatch(yes, normalized):
+        return "accept", ""
+    details = r"(?:find|within|under|over|at|tim|an|o|q5|quan 5|lang|voi|trong|ban kinh|cach|pham vi|duoi|tren|tu|tam|khoang|toi da|toi thieu|it nhat|ngan sach|gia)\b|[<>≤≥\d]"
+    prefix = re.match(yes + rf"(?:\s*[,!:]\s*|\s+(?={details}))", normalized)
+    if prefix:
+        return "accept", clean[prefix.end():]
+    return None, clean
+
+
+# Sở thích gắn với món (khác chế độ ăn chay/mặn của người dùng)
+_DISH_ATTR_PREFS = {"cay", "khong_cay", "it_cay", "thanh_dam"}
+
+
+@app.post("/chat")
+def chat(body: ChatBody):
+    return _chat_turn(body, regex_only=False)
+
+
+def _chat_turn(body: ChatBody, *, regex_only: bool):
+    if regex_only:
+        # "1 xị", "2 chục", "nửa cây số", "cs2"... -> dạng chuẩn regex hiểu được
+        body = body.model_copy(update={"message": normalize_slang(body.message)})
+
+    previous = {
+        "campus": body.campus,
+        "budget_min": None if body.budget_is_default else body.budget_min,
+        "budget": None if body.budget_is_default else body.budget,
+        "budget_unlimited": body.budget_unlimited,
+        "budget_is_default": body.budget_is_default or False,
+        "radius_m": None if body.radius_is_default else body.radius_m,
+        "radius_unlimited": body.radius_unlimited,
+        "radius_is_default": body.radius_is_default or False,
+        "food_name": body.food_name,
+        "place_name": body.place_name,
+        "preference": body.preference,
+        "cuisine": body.cuisine,
+        "keywords": body.keywords,
+        # Truyền emotion context từ frontend vào ngữ cảnh hội thoại
+        "emotion": body.emotion,
+        "emotion_turn": body.emotion_turn,
+        "turn_count": body.turn_count or 0,
+        "allergies": list(body.allergies)
+    }
+
+    decision, message = (None, body.message)
+    if body.pending_action:
+        decision, message = _resolve_search_offer(body.message)
+    # A radius refines the offered dishes. Parse it separately so neither the model
+    # nor the fallback can mistake "trong vòng" for the name of a replacement dish.
+    offer_radius = None
+    if body.suggested_foods:
+        message = unicodedata.normalize("NFC", message)
+        distance = re.search(
+            r"(?<!\w)(?:(?:(?:voi|chi|o) )?(?:trong(?: vong| pham vi| khoang cach| ban kinh)?|ban kinh|khoang cach|cach(?: truong)?|pham vi)\s+)?"
+            r"(?:(?:duoi|toi da|khoang|tam)\s+)?\d+(?:[.,]\d+)?\s*(?:km|met|m)\b", normalize_text(message),
+        )
+        if distance:
+            offer_radius = parse_radius(distance[0])
+            message = (message[:distance.start()] + " " + message[distance.end():]).strip(" ,.!?")
+            if normalize_text(message) in ("nhe", "nha", "thoi", "a"):
+                message = ""
+            if body.pending_action:
+                decision = decision or "accept"
+    choice = ordinal_choice(message, body.suggested_foods) if body.suggested_foods else None
+    if choice == "":
+        return {**body.model_dump(exclude={"message"}), "ready": False,
+                "reply": "Bạn chọn giúp mình một trong các món: " + ", ".join(body.suggested_foods) + " nhé."}
+    # Bộ lọc phụ (cay/chay, sắp xếp, đi bộ, giờ mở, nhóm người) bằng regex CHỈ dùng ở nhánh dự phòng.
+    # Có Gemini thì gửi nguyên câu cho Gemini hiểu, regex không chen vào / không cắt bớt câu.
+    if regex_only:
+        message, modifiers = search_modifiers(message)
+    else:
+        modifiers = {}
+    pref_mentioned = False  # lượt này người dùng có nhắc sở thích (cay/chay/...) không
+    if body.pending_action and (choice or CAMPUS_Q5.search(normalize_text(message)) or CAMPUS_LANG.search(normalize_text(message))):
+        decision = decision or "accept"
+    if decision:
+        previous.update(emotion=None, emotion_turn=None)
+    distance_mode = modifiers.get("distance_mode", body.distance_mode)
+    sort_order = modifiers.get("sort_order", body.sort_order)
+    open_at = modifiers.get("open_at", body.open_at)
+    food_options = []
+    generated_foods = []
+    generated_reply = None
+    pending_action = None
+    normalized_message = normalize_text(message)
+    any_dish = accepts_any_dish(normalized_message)
+    unlimited = {f"{key}_unlimited": True for key, pattern in UNLIMITED_PATTERNS.items()
+                 if pattern.search(normalized_message)}
+    if not regex_only:
+        try:
+            extracted = ExtractedIntent() if (decision or modifiers or offer_radius is not None) and not message else extract_intent(message, previous)
+            extracted = validate_intent(extracted)
+            food_options = extracted.food_options
+            pref_mentioned = extracted.preference is not None
+            if extracted.distance_mode:
+                distance_mode = extracted.distance_mode
+            if extracted.group_size and extracted.group_size > 1 and (extracted.budget or extracted.budget_min):
+                n = extracted.group_size
+                extracted = extracted.model_copy(update={
+                    "budget": extracted.budget // n if extracted.budget else None,
+                    "budget_min": (extracted.budget_min + n - 1) // n if extracted.budget_min else None,
+                })
+            if "sort_order" not in modifiers and extracted.sort_order:
+                sort_order = extracted.sort_order
+            if "open_at" not in modifiers and extracted.open_at is not None:
+                open_at = extracted.open_at
+            if extracted.emotion and extracted.reply:
+                candidate = extracted.reply.strip()
+                if 0 < len(candidate) <= 500 and "?" not in candidate:
+                    generated_foods = list(dict.fromkeys(
+                        food.strip() for food in extracted.suggested_foods
+                        if food.strip() and re.search(
+                            r"(?<!\w)" + re.escape(food.strip()) + r"(?!\w)", candidate, re.I
+                        )
+                    ))[:2]
+                    if generated_foods:
+                        generated_reply = candidate
+            intent = merge_context(previous, extracted.model_copy(update=unlimited))
+
+        except Exception as exc:
+            print(f"[INPUT UNDERSTANDING ERROR] {type(exc).__name__}: {exc}")
+            names = [body.food_name, body.place_name, *body.suggested_foods]
+            for catalog in _catalog_names.values():
+                names.extend(catalog)
+            translated = translate_for_regex(body.message, names)
+            return _chat_turn(body.model_copy(update={"message": translated}), regex_only=True)
+    else:
+        # Fallback nhận diện dị ứng (khi Gemini offline)
+        intent = previous.copy()
+        merged_all = list(intent.get("allergies") or [])
+        for pat in (
+            r"(?:bị\s+)?dị\s*ứng\s+(?:với\s+)?([^,.!?;]+)",
+            r"(?<!\w)(?:không|ko|k)\s+ăn\s+(?:được\s+)?([^,.!?;]+)",
+            r"kiêng\s+(?:ăn\s+)?([^,.!?;]+)",
+            r"tránh\s+(?:món\s+có\s+)?([^,.!?;]+)",
+        ):
+            for m in re.finditer(pat, message.lower()):
+                for part in re.split(r"\s*(?:,|/|\bvà\b|\bvới\b|\bhay\b|\bhoặc\b)\s*", m.group(1)):
+                    clean_p = re.sub(r"\b(nhé|nha|ạ|đâu|hết|nào|gì|món|thức ăn)\b", "", part).strip()
+                    if 1 <= len(clean_p) <= 30 and clean_p not in merged_all:
+                        merged_all.append(clean_p)
+        intent["allergies"] = merged_all
+        # Che các mệnh đề dị ứng để "không ăn được hải sản" không bị hiểu thành tên món
+        food_message = message
+        for pat in (
+            r"(?:bị\s+)?dị\s*ứng\s+(?:với\s+)?[^,.!?;]+",
+            r"(?<!\w)(?:không|ko|k)\s+ăn\s+(?:được\s+)?[^,.!?;]+",
+            r"kiêng\s+(?:ăn\s+)?[^,.!?;]+",
+            r"tránh\s+(?:món\s+có\s+)?[^,.!?;]+",
+        ):
+            food_message = re.sub(pat, ",", food_message, flags=re.I)
+        # Chuyển văn bản về dạng không dấu để Regex dễ nhận diện
+
+        # Giữ lại ngữ cảnh trước đó
+        # Nhận diện địa điểm
+        if CAMPUS_Q5.search(normalized_message):
+            intent["campus"] = "q5"
+
+        if CAMPUS_LANG.search(normalized_message):
+            intent["campus"] = "lang"
+        if re.search(r"\b(?:an\s+chay|do\s+chay|mon\s+chay|quan\s+chay|thuan\s+chay)\b", normalized_message):
+            intent["preference"] = "chay"
+        elif re.search(r"\b(?:an\s+man|do\s+man|mon\s+man|khong\s+an\s+chay)\b", normalized_message):
+            intent["preference"] = "man"
+
+        # Nhận diện ngân sách – dùng normalizer (hỗ trợ 200000, 200k, v.v.)
+        food_res = fallback_extract_food(food_message)
+        budget_message = message
+        if food_res.place_name:
+            budget_message = budget_message.replace(food_res.place_name, "", 1)
+        low, high = parse_budget_bounds(normalize_text(budget_message))
+
+        radius = parse_radius(normalized_message)
+
+        # Fallback nhận diện món ăn (Food Understanding - không dùng danh sách cứng)
+        budget_only = decision == "accept" and (low is not None or high is not None) and re.match(
+            r"^(?:duoi|tren|tu|tam|khoang|toi da|toi thieu|it nhat|ngan sach|gia)\b|^[<>≤≥\d]", normalized_message
+        ) and not re.search(r"\b(?:tim|an|mon|quan)\b", normalized_message)
+        if food_res.food_name and not budget_only:
+            intent["food_name"] = food_res.food_name
+        if food_res.place_name:
+            intent["place_name"] = food_res.place_name
+        if food_res.preference:
+            intent["preference"] = food_res.preference
+
+        # Nếu đổi sang ăn chay/mặn mà không nêu món mới -> xóa food_name cũ hoặc từ bẩn
+        if intent.get("food_name"):
+            fn_clean = normalize_text(intent["food_name"]).strip()
+            if fn_clean in {"man", "an man", "mon man", "do man", "thuc an man", "mon an man"}:
+                intent["food_name"] = None
+                intent.setdefault("preference", "man")
+            elif fn_clean in {"chay", "an chay", "mon chay", "do chay", "thuc an chay", "mon an chay"}:
+                intent["food_name"] = None
+                intent.setdefault("preference", "chay")
+            elif fn_clean in {"mon an", "do an", "thuc an"}:
+                intent["food_name"] = None
+        if not food_res.food_name and intent.get("preference") in ("chay", "man") and re.search(
+            r"\b(?:an\s+chay|do\s+chay|mon\s+chay|an\s+man|do\s+man|mon\s+man)\b", normalized_message
+        ):
+            intent["food_name"] = None
+        
+        # Fallback nhận diện cảm xúc (khi Gemini offline)
+        # So khớp theo TỪ: "duoi 35k" (dưới) không còn bị hiểu là "đuối", "500 met" không là "mệt"
+        low_msg = message.lower()
+        emo_cat = fallback_emotion(message)
+
+        turn = (previous.get("turn_count") or 0) + 1
+        intent["turn_count"] = turn
+
+        if emo_cat and not re.search(r"\btim\b", normalized_message):
+            wants_food = bool(re.search(r"(?<!\w)(?:ăn|an|món|mon|quán|quan|gợi ý|goi y)(?!\w)", low_msg))
+            intent["intent"] = "emotion_based_food_suggestion"
+            intent["emotion"] = {"category": emo_cat, "confidence": 0.85, "wants_food_suggestion": wants_food}
+            intent["emotion_turn"] = turn
+
+        merge_limits(intent, {"budget_min": low, "budget": high, "radius_m": radius, **unlimited})
+
+    if offer_radius is not None:
+        merge_limits(intent, {"radius_m": offer_radius})
+    if "group_bounds" in modifiers:
+        low, high = modifiers["group_bounds"]
+        merge_limits(intent, {"budget_min": low, "budget": high})
+    if "preference" in modifiers:
+        intent["preference"] = modifiers["preference"]
+    # Đổi sang món khác mà không nhắc lại cay/không cay/thanh đạm -> bỏ sở thích thuộc về món cũ
+    # (vd "mì cay" -> "cơm tấm" không còn lọc "cay"). Chế độ ăn chay/mặn vẫn giữ qua các lượt.
+    new_food = normalize_text(intent.get("food_name") or "").strip()
+    old_food = normalize_text(previous.get("food_name") or "").strip()
+    # Nhánh Gemini: Gemini quyết định lượt này có nhắc sở thích không (extracted.preference != null).
+    # Nhánh regex: dò từ khoá.
+    if regex_only:
+        pref_mentioned = "preference" in modifiers or bool(re.search(
+            r"\bcay\b(?! so\b)|\bthanh dam\b|\bit dau mo\b", normalized_message
+        ))
+    mentions_attr = pref_mentioned
+    if (new_food and new_food != old_food and not mentions_attr
+            and intent.get("preference") in _DISH_ATTR_PREFS
+            and intent.get("preference") == previous.get("preference")):
+        intent["preference"] = None
+    if re.search(r"\b(?:tim|kiem)\b", normalized_message) and re.search(r"\b(?:khong|ko|chang) (?:con )?(?:buon|met|vui|stress|chan)\b", normalized_message):
+        intent.update(intent="search_food", emotion=None)
+    if any_dish:
+        intent.update(food_name=None, intent="search_food")
+        food_options = []
+    elif choice:
+        intent["food_name"] = choice
+    elif modifiers and normalize_text(intent.get("food_name") or "") in ("mon", "quan", "tim mon", "tim quan"):
+        intent["food_name"] = previous.get("food_name")
+
+    # --- Guardrail kiểm tra chất vi lượng / phụ gia không thể xác minh ---
+    raw_allergies = intent.get("allergies") or []
+    unverifiable = find_unverifiable_allergens(raw_allergies)
+    if unverifiable:
+        bad_list = ", ".join(unverifiable)
+        safe_remaining = [a for a in raw_allergies if a not in unverifiable]
+        return {
+            "ready": False,
+            "blocked_by_guardrail": True,
+            "campus": intent.get("campus"),
+            "budget_min": intent.get("budget_min"),
+            "budget": intent.get("budget"),
+            "budget_unlimited": intent.get("budget_unlimited", False),
+            "budget_is_default": intent.get("budget_is_default", False),
+            "radius_m": intent.get("radius_m"),
+            "radius_unlimited": intent.get("radius_unlimited", False),
+            "radius_is_default": intent.get("radius_is_default", False),
+            "food_name": intent.get("food_name"),
+            "place_name": intent.get("place_name"),
+            "preference": intent.get("preference"),
+            "allergies": safe_remaining,
+            "reply": (
+                f"Vì lý do an toàn sức khỏe, HEANA không thể lọc chính xác các chất vi lượng/phụ gia như "
+                f"**{bad_list}** do thực đơn quán ăn bình dân không công bố thành phần hóa học chi tiết. "
+                f"Bạn vui lòng hỏi trực tiếp chủ quán trước khi gọi món nhé!"
+            ),
+            "emotion": intent.get("emotion"),
+            "emotion_turn": intent.get("emotion_turn"),
+            "turn_count": intent.get("turn_count"),
+        }
+
+    normalized_allergies = canonical_allergen_list(raw_allergies)
+    
+    # --- Xác định reply ---
+    detected_intent = intent.get("intent", "search_food")
+    food_display = intent.get("food_name") or ""
+
+    # Trường hợp emotion-based: trả lời cảm xúc nếu không đủ thông tin tìm kiếm
+    emotion_reply, fallback_foods = _build_emotion_reply(intent)
+    suggested_foods = body.suggested_foods
+    if any_dish or food_display or decision in ("decline", "replace"):
+        suggested_foods = []
+    raw_food = fallback_extract_food(message).food_name if re.search(r"\b(hoặc|hoac|hay)\b", message, re.I) else None
+    if raw_food and not any_dish:
+        alternatives = re.split(r"\s+(?:hoặc|hoac|hay)\s+", raw_food, flags=re.I)
+        if len(alternatives) > 1:
+            food_options = alternatives
+    if food_options and not choice:
+        suggested_foods = list(dict.fromkeys(dish.strip() for dish in food_options if dish.strip()))
+        intent["food_name"] = None
+        food_display = ""
+    search_dishes = food_display or " hoặc ".join(suggested_foods)
+
+    if (detected_intent == "other" and not emotion_reply and not modifiers and not decision) or re.search(r"\b(?:thoi tiet|troi co mua|du bao mua)\b", normalized_message):
+        reply = "Mình có thể giúp bạn tìm món hoặc quán ăn gần trường. Bạn muốn ăn gì?"
+        ready = False
+    elif decision == "decline":
+        reply = "Ừ, mình dừng tìm quán ở đây nhé."
+        ready = False
+    elif not decision and detected_intent == "emotion_based_food_suggestion" and emotion_reply and not intent.get("place_name"):
+        reply = (generated_reply or emotion_reply) + " Mình tìm quán gần trường cho bạn nhé?"
+        suggested_foods = generated_foods if generated_reply else fallback_foods
+        if suggested_foods:
+            intent["food_name"] = None
+        pending_action = "confirm_emotion_search"
+        ready = False
+
+    elif not intent.get("campus") and not intent.get("place_name"):
+        if search_dishes:
+            reply = f"Bạn muốn tìm {search_dishes} ở cơ sở Quận 5 hay Làng Đại học?"
+        else:
+            reply = "Bạn muốn tìm quán ở cơ sở Quận 5 hay Làng Đại học?"
+        ready = False
+
+    elif not intent.get("budget_min") and not intent.get("budget") and not intent.get("budget_unlimited"):
+        reply = "Ngân sách tối đa mỗi người của bạn là bao nhiêu?"
+        ready = False
+
+    elif not intent.get("radius_m") and not intent.get("radius_unlimited"):
+        reply = "Bạn muốn tìm quán trong khoảng cách bao xa?"
+        ready = False
+
+    else:
+        details = []
+        if search_dishes:
+            details.append(f"món {search_dishes}")
+        if intent.get("place_name"):
+            details.append(f"quán {intent['place_name']}")
+        if intent.get("campus") in CAMPUSES:
+            campus_label = "Quận 5" if intent["campus"] == "q5" else "Làng Đại học"
+            details.append(f"khu vực {campus_label}")
+        if intent.get("preference"):
+            preference_label = {
+                "khong_cay": "không cay",
+                "it_cay": "ít cay",
+                "thanh_dam": "thanh đạm",
+                "chay": "ăn chay (loại bỏ thịt, cá, hải sản)",
+                "man": "ăn mặn",
+            }.get(intent["preference"], intent["preference"])
+            details.append(f"chế độ {preference_label}")
+        if open_at is not None:
+            details.append(f"mở cửa lúc {open_at // 60:02d}:{open_at % 60:02d}")
+        if sort_order:
+            details.append({"near": "ưu tiên gần nhất", "price_asc": "giá thấp nhất trước", "price_desc": "giá cao nhất trước"}[sort_order])
+        radius_label = "quãng đường đi bộ" if distance_mode == "walking" else "bán kính"
+        if intent.get("budget_unlimited"):
+            details.append("không giới hạn giá")
+        else:
+            low, high = intent.get("budget_min"), intent.get("budget")
+            def vnd(value):
+                return f"{value:,}đ".replace(",", ".")
+            if low and high:
+                details.append(f"ngân sách từ {vnd(low)} đến {vnd(high)}")
+            elif low:
+                details.append(f"ngân sách tối thiểu {vnd(low)}")
+            else:
+                details.append(f"ngân sách tối đa {vnd(high)}")
+        if intent.get("radius_unlimited"):
+            details.append("không giới hạn bán kính")
+        else:
+            details.append(f"{radius_label} {intent['radius_m']} m")
+        if normalized_allergies:
+                    details.append(f"tránh dị ứng {', '.join(normalized_allergies)}")
+        reply = "Mình đã ghi nhận " + ", ".join(details) + "."
+        ready = True
+        if "group_bounds" in modifiers:
+            reply += " Ngân sách tính theo mỗi người."
+       
+    return {
+        "ready": ready,
+        "distance_mode": distance_mode,
+        "sort_order": sort_order,
+        "open_at": open_at,
+        "pending_action": pending_action,
+        "suggested_foods": suggested_foods,
+        "campus": intent.get("campus"),
+        "budget_min": intent.get("budget_min"),
+        "budget": intent.get("budget"),
+        "budget_unlimited": intent.get("budget_unlimited", False),
+        "budget_is_default": intent.get("budget_is_default", False),
+        "radius_m": intent.get("radius_m"),
+        "radius_unlimited": intent.get("radius_unlimited", False),
+        "radius_is_default": intent.get("radius_is_default", False),
+        "food_name": intent.get("food_name"),
+        "place_name": intent.get("place_name"),
+        "preference": intent.get("preference"),
+        "reply": reply,
+        # Trả về emotion context để frontend lưu và gửi lại lượt sau
+        "emotion": intent.get("emotion"),
+        "emotion_turn": intent.get("emotion_turn"),
+        "turn_count": intent.get("turn_count"),
+        "allergies": normalized_allergies,
+        "blocked_by_guardrail": False,
+    }
+
+class MenuMetaIn(BaseModel):
+    phone: Optional[str] = Field(default=None, max_length=60)
+    hours: Optional[str] = Field(default=None, max_length=255)
+    notes: Optional[str] = None
+
+class ContributeIn(BaseModel):
+    name: str = Field(min_length=2, max_length=180)
+    campus: str
+    lat: Optional[float] = None  # bo trong -> server tu dinh vi tu dia chi
+    lng: Optional[float] = None
+    maps_url: Optional[str] = Field(default=None, max_length=2000)  # link Google Maps (tuy chon)
+    price_min: Optional[int] = Field(default=None, ge=0)  # bo trong -> AI/server tu tinh
+    price_max: Optional[int] = Field(default=None, ge=0)
+    cuisine: str = Field(min_length=1, max_length=80)
+    address: str = Field(min_length=2)
+    hours: str = Field(default="", max_length=255)
+    note: Optional[str] = None
+    menu_meta: Optional[MenuMetaIn] = None
+
+
+@app.post("/places/contribute")
+def contribute_place(
+    body: ContributeIn,
+    request: Request,
+    user: dict = Depends(verified_user),
+):
+    """Dong gop quan + rate limit + chong trung."""
+    if body.campus not in CAMPUSES:
+        raise HTTPException(400, "campus phai la q5 hoac lang")
+    if (
+        body.price_min is not None
+        and body.price_max is not None
+        and body.price_max < body.price_min
+    ):
+        raise HTTPException(400, "price_max phai >= price_min")
+    name = body.name.strip()
+
+    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if not ip:
+        ip = request.client.host if request.client else "unknown"
+
+    ok, msg = check_contribute_allowed(user["id"], ip)
+    if not ok:
+        raise HTTPException(status_code=429, detail=msg)
+
+    depth = queue_enter()
+    try:
+        if depth > 50:
+            raise HTTPException(503, "He thong dang tai cao. Thu lai sau.")
+        lat, lng, approx, source = resolve_location(body.address, body.lat, body.lng, body.maps_url, body.campus)
+        price_min, price_max = derive_prices(body.price_min, body.price_max, [])
+
+        conn = get_conn()
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(
+                "SELECT id FROM places WHERE campus = %s AND LOWER(name) = LOWER(%s) LIMIT 1",
+                (body.campus, name),
+            )
+            if cur.fetchone():
+                raise HTTPException(409, "Quan nay da co (trung ten + co so).")
+
+            note = (body.note or "").strip()
+            address = body.address.strip()
+            if note:
+                address = f"{address} | {note}"
+            address = address[:255]
+
+            mm = body.menu_meta
+            phone = (mm.phone.strip()[:60] or None) if mm and mm.phone else None
+            menu_notes = (mm.notes.strip() or None) if mm and mm.notes else None
+            cur.execute(
+                """INSERT INTO places
+                (name, campus, lat, lng, price_min, price_max, cuisine, address, hours_text, phone, menu_notes)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (name, body.campus, lat, lng, price_min, price_max,
+                 body.cuisine.strip(), address, (body.hours or "Chua ro")[:80] or None,
+                 phone, menu_notes),
+            )
+            conn.commit()
+            new_id = cur.lastrowid
+            record_contribute(user["id"], ip)
+            return {
+                "ok": True,
+                "id": new_id,
+                "lat": lat,
+                "lng": lng,
+                "approx_location": approx,
+                "location_source": source,
+                "rate_limit": queue_stats(),
+            }
+        finally:
+            cur.close()
+            conn.close()
+    finally:
+        queue_leave()
+
+
+
+
+@app.post("/menu/scan")
+async def menu_scan(
+    request: Request,
+    files: list[UploadFile] = File(default=[]),
+    file: Optional[UploadFile] = File(default=None),
+    user: dict = Depends(verified_user),
+):
+    """Nhan 1..10 anh (cac trang cua cung 1 menu), Gemini Vision doc -> mon + gia + thong tin quan."""
+    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if not ip and request.client:
+        ip = request.client.host
+    check_contribute_allowed(user["id"], ip or "unknown")
+
+    uploads = list(files) + ([file] if file else [])
+    if not uploads:
+        raise HTTPException(400, "Chua co anh nao")
+    if len(uploads) > 10:
+        raise HTTPException(400, "Toi da 10 anh moi lan")
+
+    images: list[tuple[bytes, str]] = []
+    total = 0
+    for up in uploads:
+        mime = (up.content_type or "image/jpeg").lower()
+        if not mime.startswith("image/"):
+            raise HTTPException(400, "Chi nhan file anh (jpeg/png/webp)")
+        raw = await up.read()
+        if not raw:
+            raise HTTPException(400, "Co file anh rong")
+        if len(raw) > 8 * 1024 * 1024:
+            raise HTTPException(400, "Moi anh toi da 8MB")
+        total += len(raw)
+        if total > 25 * 1024 * 1024:
+            raise HTTPException(400, "Tong dung luong anh toi da 25MB")
+        images.append((raw, mime))
+
+    try:
+        # chay trong thread de khong chan cac request khac (Gemini mat vai chuc giay)
+        result = await run_in_threadpool(scan_menu_images, images)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Loi Gemini OCR: {e}")
+
+    return {"ok": True, "images": len(images), **result}
+
+
+class DishIn(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    price: Optional[int] = Field(default=None, ge=0)
+    category: Optional[str] = Field(default=None, max_length=120)
+    note: Optional[str] = None
+    ingredients: list[str] = Field(default_factory=list)
+
+
+class ContributeWithMenuIn(BaseModel):
+    name: str = Field(min_length=2, max_length=180)
+    campus: str
+    lat: Optional[float] = None  # bo trong -> server tu dinh vi tu dia chi
+    lng: Optional[float] = None
+    maps_url: Optional[str] = Field(default=None, max_length=2000)  # link Google Maps (tuy chon)
+    price_min: Optional[int] = Field(default=None, ge=0)  # bo trong -> AI/server tu tinh
+    price_max: Optional[int] = Field(default=None, ge=0)
+    cuisine: str = Field(min_length=1, max_length=80)
+    address: str = Field(min_length=2)
+    hours: str = Field(default="", max_length=255)
+    note: Optional[str] = None
+    dishes: list[DishIn] = []
+    menu_meta: Optional[MenuMetaIn] = None
+
+
+@app.post("/places/contribute-with-menu")
+def contribute_with_menu(
+    body: ContributeWithMenuIn,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(verified_user),
+):
+    """Tao quan + luu danh sach mon (sau khi user xac nhan ket qua OCR)."""
+    if body.campus not in CAMPUSES:
+        raise HTTPException(400, "campus phai la q5 hoac lang")
+    if (
+        body.price_min is not None
+        and body.price_max is not None
+        and body.price_max < body.price_min
+    ):
+        raise HTTPException(400, "price_max phai >= price_min")
+
+    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if not ip and request.client:
+        ip = request.client.host
+    ok, msg = check_contribute_allowed(user["id"], ip or "unknown")
+    if not ok:
+        raise HTTPException(429, msg)
+
+    depth = queue_enter()
+    try:
+        if depth > 50:
+            raise HTTPException(503, "He thong dang tai cao.")
+        lat, lng, approx, source = resolve_location(body.address, body.lat, body.lng, body.maps_url, body.campus)
+        price_min, price_max = derive_prices(body.price_min, body.price_max, body.dishes)
+        name = body.name.strip()
+        conn = get_conn()
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(
+                "SELECT id FROM places WHERE campus = %s AND LOWER(name) = LOWER(%s) LIMIT 1",
+                (body.campus, name),
+            )
+            if cur.fetchone():
+                raise HTTPException(409, "Quan da ton tai (trung ten + co so).")
+
+            note = (body.note or "").strip()
+            address = body.address.strip()
+            if note:
+                address = f"{address} | {note}"
+            address = address[:255]
+            mm = body.menu_meta
+            phone = (mm.phone.strip()[:60] or None) if mm and mm.phone else None
+            menu_notes = (mm.notes.strip() or None) if mm and mm.notes else None
+
+            cur.execute(
+                """INSERT INTO places
+                (name, campus, lat, lng, price_min, price_max, cuisine, address, hours_text, phone, menu_notes)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (name, body.campus, lat, lng, price_min, price_max,
+                 body.cuisine.strip(), address, (body.hours or "Chua ro")[:80] or None,
+                 phone, menu_notes),
+            )
+            place_id = cur.lastrowid
+
+            missing_ingredient_ids = []
+            for d in body.dishes[:150]:
+                ingredients = _clean_ings(d.ingredients)
+                cur.execute(
+                    "INSERT INTO dishes (place_id, name, price, ingredients, description, image_url) "
+                    "VALUES (%s,%s,%s,%s,%s,%s)",
+                    (
+                        place_id,
+                        d.name.strip()[:180],
+                        d.price if d.price is not None else 0,
+                        json.dumps(ingredients, ensure_ascii=False),
+                        (d.note or d.category or "").strip()[:300] or None,
+                        None,
+                    ),
+                )
+                if not ingredients:
+                    missing_ingredient_ids.append(cur.lastrowid)
+            
+            if mm and mm.hours:
+                cur.execute("UPDATE places SET hours_text = %s WHERE id = %s", (mm.hours.strip()[:80], place_id))
+            conn.commit()
+            record_contribute(user["id"], ip or "unknown")
+            if missing_ingredient_ids:
+                background_tasks.add_task(analyze_dishes_background, missing_ingredient_ids)
+            return {
+                "ok": True,
+                "id": place_id,
+                "lat": lat,
+                "lng": lng,
+                "approx_location": approx,
+                "location_source": source,
+                "price_min": price_min,
+                "price_max": price_max,
+                "dishes_saved": min(len(body.dishes), 150),
+            }
+        finally:
+            cur.close()
+            conn.close()
+    finally:
+        queue_leave()
+
+
+@app.get("/places/saved")
+def list_saved_places(user: dict = Depends(current_user)):
+    """Quan user da luu: day du thong tin + menu, khong loc theo ban kinh."""
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        cur.execute(
+            "SELECT p.id, p.name, p.campus, p.lat, p.lng, p.price_min, p.price_max, "
+            "p.cuisine, p.address, p.hours_text AS hours "
+            "FROM saves s JOIN places p ON p.id = s.place_id "
+            "WHERE s.user_id = %s ORDER BY p.id DESC",
+            (user["id"],),
+        )
+        rows = cur.fetchall()
+        dishes, meta = fetch_menu(cur, [r["id"] for r in rows])
+        return [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "campus": r["campus"],
+                "lat": float(r["lat"]),
+                "lng": float(r["lng"]),
+                "price_min": int(r["price_min"]),
+                "price_max": int(r["price_max"]),
+                "cuisine": r["cuisine"],
+                "address": r["address"],
+                "hours": r["hours"],
+                "dishes": dishes.get(r["id"], []),
+                "menu_meta": meta.get(r["id"]),
+            }
+            for r in rows
+        ]
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.get("/places/{place_id}/info")
+def place_info(place_id: int):
+    """Menu (mon, gia, nhom) + thong tin AI doc duoc tu anh menu cua 1 quan."""
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        dishes, meta = fetch_menu(cur, [place_id])
+        return {"dishes": dishes.get(place_id, []), "menu_meta": meta.get(place_id)}
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.get("/places/{place_id}/dishes")
+def list_dishes(place_id: int):
+    conn = get_conn()
+    cur = conn.cursor(dictionary=True)
+    try:
+        try:
+            cur.execute(
+                "SELECT id, name, NULL AS category, price, description AS note FROM dishes WHERE place_id = %s AND is_available = 1 ORDER BY id",
+                (place_id,),
+            )
+            return cur.fetchall()
+        except Exception:
+            return []
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.get("/health")
+def health():
+    try:
+        conn = get_conn()
+        conn.close()
+        mysql_ok = True
+    except Exception:
+        mysql_ok = False
+    return {"status": "ok", "mysql": mysql_ok, "rate_limit": queue_stats()}
